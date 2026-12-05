@@ -414,9 +414,33 @@ document.addEventListener("drop", function (e) {
   e.preventDefault();
   loadFile(e.dataTransfer.files[0]);
 });
+/* ====== 默认视频：打开就自动生成莲花 ====== */
+const DEFAULT_SRC = "flower.mp4";
+
+function loadUrl(url, name) {
+  vid.src = url;
+  vid.muted = true;
+  vid.loop = true;
+  vid.setAttribute("muted", "");
+  vid.setAttribute("playsinline", "");
+  vid.playbackRate = SPEED;
+
+  var go = function () {
+    fitTo(vid.videoHeight / vid.videoWidth);
+    src = { kind: "video", el: vid };
+    ready(name || "换一个");
+    var pr = vid.play();
+    if (pr && pr.catch) pr.catch(function () {});
+  };
+  if (vid.readyState >= 2) go();
+  else vid.onloadeddata = go;
+}
 
 layout(W * 0.78);
 requestAnimationFrame(loop);
+
+if (DEFAULT_SRC) loadUrl(DEFAULT_SRC, "换一个");
+
 </script>
 </body>
 </html>
