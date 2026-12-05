@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>数字花 · 抠图铺字</title>
+<style>
+  html, body {
+    margin: 0; min-height: 100%;
+    background: #f1f1ef;
+    display: flex; align-items: center; justify-content: center;
+    font-family: -apple-system, system-ui, "PingFang SC", sans-serif;
+  }
+  #wrap { position: relative; }
+  #cv { display: block; border-radius: 8px; box-shadow: 0 14px 50px rgba(0,0,0,.10); cursor: crosshair; }
+  #pick {
+    position: absolute; inset: 0; z-index: 3;
+    display: flex; align-items: center; justify-content: center;
+    border: 2px dashed rgba(0,0,0,.16); border-radius: 8px;
+    background: rgba(255,255,255,.90);
+    color: #8a8a8a; font-size: 14px; letter-spacing: 1px;
+    cursor: pointer; transition: opacity .25s; text-align: center; padding: 0 20px;
+  }
+  #pick.mini {
+    inset: auto; right: 10px; top: 10px;
+    width: auto; height: auto; padding: 5px 12px;
+    border: none; border-radius: 999px;
+    background: rgba(255,255,255,.92);
+    box-shadow: 0 2px 10px rgba(0,0,0,.14);
+    font-size: 12px; color: #777; opacity: .85;
+  }
+  #file { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; }
+  #vid { display: none; }
+  #tip { position: fixed; left: 12px; bottom: 10px; font-size: 12px; color: #b3b3b3; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="cv"></canvas>
+  <label id="pick">
+    <input type="file" id="file" accept="video/*,image/*" />
+    <span id="pickText">点我选一段花开视频（或一张图片）</span>
+  </label>
+</div>
+<video id="vid" playsinline muted loop></video>
+<div id="tip">抠错了？点一下画面里的背景重新定色</div>
+
+<script>
+/* ====== 参数 ====== */
+const CH          = "1";
+const COLS        = 56;
+const FONT_K      = 0.90;
+const COVER_ALPHA = 0.92;
+const WASH_ALPHA  = 0.55;
+const TOL         = 45;
+const MASK_UPDATE = 4;
+const ZERO_RATE   = 0.35;
+const FLIP_MIN    = 120;
+const FLIP_MAX    = 600;
+const SHIMMER     = 0.25;
+const MASK_SCALE  = 0.5;
+const HUD         = true;
+const ASPECT_MIN  = 0.55;
+const ASPECT_MAX  = 1.55;
+const SPEED       = 0.60;
+
+const CUT_GREEN   = true;   // ★去掉绿色（茎和叶）
+const GREEN_K     = 1.12;   // 绿的判定强度：越大越严格（留得越多）
+
+/* ====== 画布 ====== */
+const cv  = document.getElementById("cv");
+const ctx = cv.getContext("2d");
+const DPR = Math.min(window.devicePixelRatio || 1, 2);
+const W   = Math.max(320, Math.min(Math.round(window.innerWidth * 0.94), 900));
+
+let H, STEP, FONT_STR, MW, MH;
+let mask, mctx, tmpC, tctx, tdata, base, bctx;
+let cols, rows, gridA, gridG, gridNext;
+let bgMask = null;
+
+let src = null;
+let keyColor = null;
+let lastData = null;
+
+function layout(hCss) {
+  H = Math.max(200, Math.round(hCss));
+  STEP = W / COLS;
+  FONT_STR = 'bold ' + (STEP * FONT_K).toFixed(1) + 'px "Times New Roman", "Liberation Serif", "Songti SC", serif';
+
+  cv.style.width  = W + "px";
+  cv.style.height = H + "px";
+  cv.width  = Math.round(W * DPR);
+  cv.height = Math.round(H * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+  MW = Math.round(W * MASK_SCALE);
+  MH = Math.round(H * MASK_SCALE);
+
+  mask = document.createElement("canvas");
+  mask.width = MW; mask.height = MH;
+  mctx = mask.getContext("2d", { willReadFrequently: true });
+
+  tmpC = document.createElement("canvas");
+  tmpC.width = MW; tmpC.height = MH;
+  tctx = tmpC.getContext("2d");
+  tdata = tctx.createImageData(MW, MH);
+
+  base = document.createElement("canvas");
+  base.width  = Math.round(W * DPR);
+  base.height = Math.round(H * DPR);
+  bctx = base.getContext("2d");
+  bctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  bctx.fillStyle = "#ffffff";
+  bctx.fillRect(0, 0, W, H);
+
+  cols = Math.floor(W / STEP);
+  rows = Math.floor(H / STEP);
+  gridA    = new Float32Array(cols * rows);
+  gridG    = new Uint8Array(cols * rows);
+  gridNext = new Float32Array(cols * rows);
+
+  for (let i = 0; i < gridG.length; i++) {
+    gridG[i] = Math.random() < ZERO_RATE ? 0 : 1;
+    gridNext[i] = Math.random() * FLIP_MAX;
+  }
+  bgMask = null;
+}
+
+/* ====== 底部 HUD ====== */
+function hud() {
+  const y = H * 0.94, x0 = W * 0.10, x1 = W * 0.90;
+  ctx.strokeStyle = "rgba(0,0,0,.30)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(x0, y); ctx.lineTo(x1, y);
+  ctx.moveTo(x0, y); ctx.lineTo(x0 + 9, y - 9);
+  ctx.moveTo(x1, y); ctx.lineTo(x1 - 9, y - 9);
+  ctx.stroke();
+  ctx.beginPath();
+  const gap = W * 0.024;
+  for (let x = x0; x <= x1; x += gap) {
+    const h = (Math.round((x - x0) / gap) % 5 === 0) ? H * 0.020 : H * 0.010;
+    ctx.moveTo(x, y); ctx.lineTo(x, y - h);
+  }
+  ctx.stroke();
+}
+
+/* ====== 视频/图片 → 遮罩（铺满） ====== */
+function renderSourceToMask() {
+  const el = src.el;
+  const iw = src.kind === "video" ? el.videoWidth  : el.naturalWidth;
+  const ih = src.kind === "video" ? el.videoHeight : el.naturalHeight;
+  if (!iw || !ih) return false;
+
+  mctx.setTransform(1, 0, 0, 1, 0, 0);
+  mctx.fillStyle = "#ffffff";
+  mctx.fillRect(0, 0, MW, MH);
+
+  const s  = Math.max(MW / iw, MH / ih);
+  const dw = iw * s, dh = ih * s;
+  mctx.drawImage(el, (MW - dw) / 2, (MH - dh) / 2, dw, dh);
+  return true;
+}
+
+/* ====== 自动猜背景色 ====== */
+function guessKey(data) {
+  const pick = function (x, y) {
+    let r = 0, g = 0, b = 0, n = 0;
+    for (let dy = 0; dy < 4; dy++) {
+      for (let dx = 0; dx < 4; dx++) {
+        const xx = Math.min(MW - 1, Math.max(0, x + dx));
+        const yy = Math.min(MH - 1, Math.max(0, y + dy));
+        const o = (yy * MW + xx) * 4;
+        r += data[o]; g += data[o + 1]; b += data[o + 2]; n++;
+      }
+    }
+    return { r: r / n, g: g / n, b: b / n };
+  };
+  const cs = [pick(1, 1), pick(MW - 5, 1), pick(1, MH - 5), pick(MW - 5, MH - 5)];
+  let ar = 0, ag = 0, ab = 0;
+  for (let i = 0; i < 4; i++) { ar += cs[i].r; ag += cs[i].g; ab += cs[i].b; }
+  ar /= 4; ag /= 4; ab /= 4;
+  let best = cs[0], bd = Infinity;
+  for (let i = 0; i < 4; i++) {
+    const d = Math.abs(cs[i].r - ar) + Math.abs(cs[i].g - ag) + Math.abs(cs[i].b - ab);
+    if (d < bd) { bd = d; best = cs[i]; }
+  }
+  return best;
+}
+
+/* ====== 抠图 ====== */
+function buildBgMask(data) {
+  if (!bgMask || bgMask.length !== MW * MH) bgMask = new Uint8Array(MW * MH);
+  bgMask.fill(0);
+
+  const key = keyColor || guessKey(data);
+  const kr = key.r, kg = key.g, kb = key.b;
+
+  const isBg = function (p) {
+    const o = p * 4;
+    return Math.abs(data[o] - kr) < TOL &&
+           Math.abs(data[o + 1] - kg) < TOL &&
+           Math.abs(data[o + 2] - kb) < TOL;
+  };
+
+  const stack = new Int32Array(MW * MH);
+  let sp = 0;
+
+  const tryPush = function (x, y) {
+    if (x < 0 || y < 0 || x >= MW || y >= MH) return;
+    const p = y * MW + x;
+    if (bgMask[p]) return;
+    if (!isBg(p)) return;
+    bgMask[p] = 1;
+    stack[sp++] = p;
+  };
+
+  const insets = [1, 3, 6, 10, 16];
+  for (let k = 0; k < insets.length; k++) {
+    const d = insets[k];
+    if (d >= MW - 1 || d >= MH - 1) break;
+    for (let x = d; x < MW - d; x++) { tryPush(x, d); tryPush(x, MH - 1 - d); }
+    for (let y = d; y < MH - d; y++) { tryPush(d, y); tryPush(MW - 1 - d, y); }
+  }
+
+  while (sp > 0) {
+    const p = stack[--sp];
+    const x = p % MW;
+    const y = (p - x) / MW;
+    tryPush(x - 1, y); tryPush(x + 1, y);
+    tryPush(x, y - 1); tryPush(x, y + 1);
+  }
+
+  let cnt = 0;
+  for (let i = 0; i < bgMask.length; i++) if (bgMask[i]) cnt++;
+  if (cnt < bgMask.length * 0.05) {
+    for (let p = 0; p < bgMask.length; p++) if (isBg(p)) bgMask[p] = 1;
+  }
+
+  /* ★ 去掉绿色：花茎、叶子一起滚蛋 */
+  if (CUT_GREEN) {
+    for (let p = 0; p < bgMask.length; p++) {
+      if (bgMask[p]) continue;
+      const o = p * 4;
+      const r = data[o], g = data[o + 1], b = data[o + 2];
+      if (g > 40 && g > r * GREEN_K && g > b * GREEN_K) bgMask[p] = 1;
+    }
+  }
+}
+
+/* ====== 形状 → 每格铺字 ====== */
+function updateChars(data) {
+  for (let j = 0; j < rows; j++) {
+    const py = Math.min(MH - 1, Math.round((j + 0.5) * STEP * MASK_SCALE));
+    for (let i = 0; i < cols; i++) {
+      const px = Math.min(MW - 1, Math.round((i + 0.5) * STEP * MASK_SCALE));
+      const p = py * MW + px;
+      const idx = j * cols + i;
+
+      if (!bgMask || bgMask[p]) { gridA[idx] = 0; continue; }
+
+      const o = p * 4;
+      const l = data[o] * 0.3 + data[o + 1] * 0.6 + data[o + 2] * 0.1;
+      let a = COVER_ALPHA * (0.82 + 0.18 * (1 - l / 255));
+
+      const edge =
+        (px > 2 && bgMask[p - 2]) || (px < MW - 2 && bgMask[p + 2]) ||
+        (py > 2 && bgMask[p - 2 * MW]) || (py < MH - 2 && bgMask[p + 2 * MW]);
+      if (edge) a *= 0.5;
+
+      gridA[idx] = a;
+    }
+  }
+}
+
+/* ====== 灰影层 ====== */
+function updateWash(data) {
+  const g = tdata.data;
+  for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+    let l;
+    if (bgMask && bgMask[p]) {
+      l = 255;
+    } else {
+      l = data[i] * 0.3 + data[i + 1] * 0.6 + data[i + 2] * 0.1;
+      l = Math.min(255, l * 1.06);
+    }
+    g[i] = g[i + 1] = g[i + 2] = l;
+    g[i + 3] = 255;
+  }
+  tctx.putImageData(tdata, 0, 0);
+
+  bctx.clearRect(0, 0, W, H);
+  bctx.fillStyle = "#ffffff";
+  bctx.fillRect(0, 0, W, H);
+  bctx.globalAlpha = WASH_ALPHA;
+  bctx.drawImage(tmpC, 0, 0, W, H);
+  bctx.globalAlpha = 1;
+}
+
+/* ====== 主循环 ====== */
+let frame = 0;
+function loop(now) {
+  const t = now * 0.001;
+  frame++;
+
+  if (src) {
+    const ok = renderSourceToMask();
+    if (ok) {
+      const data = mctx.getImageData(0, 0, MW, MH).data;
+      lastData = data;
+      if (frame % MASK_UPDATE === 1) buildBgMask(data);
+      updateChars(data);
+      if (frame % 3 === 0) updateWash(data);
+    }
+  }
+
+  ctx.clearRect(0, 0, W, H);
+  ctx.drawImage(base, 0, 0, W, H);
+
+  ctx.font = FONT_STR;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = "#0a0a0a";
+
+  for (let j = 0; j < rows; j++) {
+    for (let i = 0; i < cols; i++) {
+      const idx = j * cols + i;
+      const a = gridA[idx];
+      if (a <= 0) continue;
+
+      if (now > gridNext[idx]) {
+        gridG[idx] = gridG[idx] ? 0 : 1;
+        gridNext[idx] = now + FLIP_MIN + Math.random() * (FLIP_MAX - FLIP_MIN);
+      }
+
+      const sh = 1 - SHIMMER + SHIMMER * Math.sin(t * 2.2 + idx * 0.7);
+      ctx.globalAlpha = Math.min(1, a * sh);
+      ctx.fillText(gridG[idx] ? CH : "0", (i + 0.5) * STEP, (j + 0.5) * STEP);
+    }
+  }
+  ctx.globalAlpha = 1;
+
+  if (HUD) hud();
+  requestAnimationFrame(loop);
+}
+
+/* ====== 点画面取背景色 ====== */
+cv.addEventListener("click", function (e) {
+  if (!lastData) return;
+  const r = cv.getBoundingClientRect();
+  const mx = Math.max(0, Math.min(MW - 1, Math.round((e.clientX - r.left) * MW / r.width)));
+  const my = Math.max(0, Math.min(MH - 1, Math.round((e.clientY - r.top) * MH / r.height)));
+  const o = (my * MW + mx) * 4;
+
+  keyColor = { r: lastData[o], g: lastData[o + 1], b: lastData[o + 2] };
+  buildBgMask(lastData);
+  updateChars(lastData);
+  updateWash(lastData);
+});
+
+/* ====== 选文件 ====== */
+const input    = document.getElementById("file");
+const pick     = document.getElementById("pick");
+const pickText = document.getElementById("pickText");
+const vid      = document.getElementById("vid");
+
+function ready(name) {
+  pick.classList.add("mini");
+  pickText.textContent = name;
+}
+
+function fitTo(aspect) {
+  const h = W * Math.min(ASPECT_MAX, Math.max(ASPECT_MIN, aspect));
+  layout(h);
+  keyColor = null;
+}
+
+function loadFile(file) {
+  if (!file) return;
+  const url = URL.createObjectURL(file);
+
+  if (/^video\//.test(file.type)) {
+    vid.src = url;
+    vid.muted = true;
+    vid.loop = true;
+    vid.setAttribute("muted", "");
+    vid.setAttribute("playsinline", "");
+    vid.playbackRate = SPEED;
+
+    const go = function () {
+      fitTo(vid.videoHeight / vid.videoWidth);
+      src = { kind: "video", el: vid };
+      ready("换一个");
+      const pr = vid.play();
+      if (pr && pr.catch) pr.catch(function () {});
+    };
+    if (vid.readyState >= 2) go();
+    else vid.onloadeddata = go;
+
+  } else if (/^image\//.test(file.type)) {
+    const img = new Image();
+    img.onload = function () {
+      fitTo(img.naturalHeight / img.naturalWidth);
+      src = { kind: "image", el: img };
+      ready("换一张");
+    };
+    img.src = url;
+  }
+}
+
+input.addEventListener("change", function (e) { loadFile(e.target.files[0]); });
+document.addEventListener("dragover", function (e) { e.preventDefault(); });
+document.addEventListener("drop", function (e) {
+  e.preventDefault();
+  loadFile(e.dataTransfer.files[0]);
+});
+
+layout(W * 0.78);
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
